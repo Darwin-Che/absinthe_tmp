@@ -74,6 +74,14 @@ defmodule Absinthe.MiddlewareTest do
       field :path, :path do
         resolve fn _, _ -> {:ok, %{}} end
       end
+
+      field :rewritten_path, :string do
+        middleware fn %{path: [field | parent_path]} = res, _ ->
+          %{res | path: [%{field | alias: "rewritten"} | parent_path]}
+        end
+
+        resolve fn _, _ -> {:error, "resolver error"} end
+      end
     end
 
     object :path do
@@ -196,5 +204,18 @@ defmodule Absinthe.MiddlewareTest do
 
     assert %{"foo" => %{"bar" => %{"result" => ["result", "bar", "foo", "RootQueryType"]}}} ==
              data
+  end
+
+  test "middleware can change the emitter cache path while the error uses the query path" do
+    pipeline = Absinthe.Pipeline.for_document(Schema)
+
+    assert {:ok, blueprint, _} = Absinthe.Pipeline.run("{ original: rewrittenPath }", pipeline)
+
+    assert %{errors: [%{message: "resolver error", path: ["original"]}]} = blueprint.result
+
+    assert Map.has_key?(
+             blueprint.execution.fields_cache,
+             {:emitter, [:query, {:query, "rewritten"}]}
+           )
   end
 end

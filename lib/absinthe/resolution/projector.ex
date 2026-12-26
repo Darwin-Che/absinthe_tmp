@@ -11,8 +11,19 @@ defmodule Absinthe.Resolution.Projector do
   the various type conditions that come along with fragments / inline fragments,
   field merging, and other wonderful stuff like that.
   """
-  def project(selections, %{identifier: parent_ident} = parent_type, path, cache, exec) do
-    key = cache_key(path, parent_ident)
+  def project(selections, parent_type, path, cache, exec) do
+    project_with_cache_path(selections, parent_type, normalize_path(path), cache, exec)
+  end
+
+  @doc false
+  def project_with_cache_path(
+        selections,
+        %{identifier: parent_ident} = parent_type,
+        cache_path,
+        cache,
+        exec
+      ) do
+    key = [parent_ident | cache_path]
 
     case Map.fetch(cache, key) do
       {:ok, fields} ->
@@ -36,12 +47,26 @@ defmodule Absinthe.Resolution.Projector do
   cache) be computed once for the whole list instead of once per element.
   """
   def cache_key(path, parent_ident) do
-    path =
-      for %{parent_type: %{identifier: i}, name: name, alias: alias} <- path do
-        {i, alias || name}
-      end
+    [parent_ident | normalize_path(path)]
+  end
 
-    [parent_ident | path]
+  # Field resolution uses this for every field, so expand the match at the call site.
+  @doc false
+  defmacro prepend_cache_segment(node, path) do
+    quote do
+      case unquote(node) do
+        %{parent_type: %{identifier: id}, name: name, alias: alias} ->
+          [{id, alias || name} | unquote(path)]
+
+        _ ->
+          unquote(path)
+      end
+    end
+  end
+
+  @doc false
+  def normalize_path(path) do
+    :lists.foldr(fn node, acc -> prepend_cache_segment(node, acc) end, [], path)
   end
 
   defp response_key(%{alias: nil, name: name}), do: name

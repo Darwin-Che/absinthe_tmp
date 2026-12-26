@@ -18,9 +18,11 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
   # applies non-null propagation along the substituted paths.
 
   alias Absinthe.{Blueprint, Type, Phase}
+  alias Absinthe.Resolution.Projector
   alias Blueprint.{Result, Execution}
 
   alias Absinthe.Phase
+  require Projector
   use Absinthe.Phase
 
   @spec run(Blueprint.t(), Keyword.t()) :: Phase.result_t()
@@ -85,7 +87,7 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
   defp do_perform_resolution(%{result: %{fields: nil}} = exec, operation, res) do
     {result, res} =
       exec.result
-      |> walk_result(operation, operation.schema_node, res, [operation])
+      |> walk_result_at(operation, operation.schema_node, res, {[operation], []})
       |> propagate_null_trimming
 
     exec = update_persisted_fields(exec, res)
@@ -112,7 +114,7 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
     |> reduce_resolution
     |> case do
       %{state: :resolved} = res ->
-        {result, res} = build_result(res, res.source, res.path)
+        {result, res} = build_result(res, res.source, with_cache_path(res.path))
         {pool, Map.put(resolved, ref, result), res}
 
       %{state: :suspended} = suspended_res ->
@@ -189,24 +191,42 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
   # longer needs it — downstream result phases can consume it (e.g.
   # Absinthe.Phoenix.Controller.Result returns raw source values for objects
   # without subselections and merges them for `@put`).
-  def walk_result(%{fields: nil} = result, bp_node, _schema_type, res, path) do
+  def walk_result(result, bp_node, schema_type, res, path) do
+    walk_result_at(result, bp_node, schema_type, res, with_cache_path(path))
+  end
+
+  # The full path carries blueprint nodes and list indices. The cache path
+  # carries only field segments, in the same leaf-to-root order.
+  defp with_cache_path(path), do: {path, Projector.normalize_path(path)}
+
+  defp push_index({path, cache_path}, index), do: {[index | path], cache_path}
+
+  defp walk_result_at(%{fields: nil} = result, bp_node, _schema_type, res, path) do
     {fields, res} = resolve_fields(bp_node, res, result.root_value, path)
     {%{result | fields: fields}, res}
   end
 
-  def walk_result(%Result.Leaf{} = result, _, _, res, _) do
+  defp walk_result_at(%Result.Leaf{} = result, _, _, res, _) do
     {result, res}
   end
 
-  def walk_result(%{values: values} = result, bp_node, schema_type, res, path) do
-    {values, res} = walk_results(values, bp_node, schema_type, res, [0 | path], [])
+  defp walk_result_at(%{values: values} = result, bp_node, schema_type, res, path) do
+    {values, res} = walk_results(values, bp_node, schema_type, res, push_index(path, 0), [])
     {%{result | values: values}, res}
   end
 
   # walk list results
-  defp walk_results([value | values], bp_node, inner_type, res, [i | sub_path] = path, acc) do
-    {result, res} = walk_result(value, bp_node, inner_type, %{res | path: path}, path)
-    walk_results(values, bp_node, inner_type, res, [i + 1 | sub_path], [result | acc])
+  defp walk_results(
+         [value | values],
+         bp_node,
+         inner_type,
+         res,
+         {[i | parent_path] = full_path, cache_path} = path,
+         acc
+       ) do
+    {result, res} = walk_result_at(value, bp_node, inner_type, %{res | path: full_path}, path)
+    next_path = push_index({parent_path, cache_path}, i + 1)
+    walk_results(values, bp_node, inner_type, res, next_path, [result | acc])
   end
 
   defp walk_results([], _, _, res = %{path: [_ | sub_path]}, _, acc),
@@ -214,7 +234,7 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
 
   defp walk_results([], _, _, res, _, acc), do: {:lists.reverse(acc), res}
 
-  defp resolve_fields(parent, res, source, path) do
+  defp resolve_fields(parent, res, source, {full_path, cache_path} = path) do
     # parent is the parent field, we need to get the return type of that field
     # that return type could be an interface or union, so let's make it concrete
     parent
@@ -226,10 +246,10 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
 
       parent_type ->
         {fields, fields_cache} =
-          Absinthe.Resolution.Projector.project(
+          Projector.project_with_cache_path(
             parent.selections,
             parent_type,
-            path,
+            cache_path,
             res.fields_cache,
             res
           )
@@ -237,7 +257,7 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
         res = %{res | fields_cache: fields_cache}
 
         {values, res} = do_resolve_fields(fields, res, source, parent_type, path, [])
-        {values, %{res | path: path}}
+        {values, %{res | path: full_path}}
     end
   end
 
@@ -263,8 +283,16 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
     parent_type
   end
 
-  defp do_resolve_fields([field | fields], res, source, parent_type, path, acc) do
-    {result, res} = maybe_fast_resolve(field, res, source, parent_type, [field | path])
+  defp do_resolve_fields(
+         [field | fields],
+         res,
+         source,
+         parent_type,
+         {full_path, cache_path} = path,
+         acc
+       ) do
+    field_path = {[field | full_path], Projector.prepend_cache_segment(field, cache_path)}
+    {result, res} = maybe_fast_resolve(field, res, source, parent_type, field_path)
     do_resolve_fields(fields, res, source, parent_type, path, [result | acc])
   end
 
@@ -288,14 +316,14 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
          res,
          source,
          parent_type,
-         path
+         {full_path, cache_path} = path
        ) do
-    {emitter, res} = prepared_emitter(res, field, parent_type, path)
+    {emitter, res} = prepared_emitter(res, field, [parent_type.identifier | cache_path])
     full_type = emitter.schema_node.type
 
     case Type.unwrap(full_type) do
       %struct{} when struct in [Type.Union, Type.Interface] ->
-        resolve_field(field, res, source, parent_type, path)
+        resolve_field_at(field, res, source, parent_type, path)
 
       _ ->
         value = Map.get(source, key)
@@ -305,20 +333,24 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
         |> to_result(emitter, full_type, res.extensions)
         |> add_errors(
           Enum.reverse(errors),
-          &put_result_error_value(&1, &2, emitter, source, path)
+          &put_result_error_value(&1, &2, emitter, source, full_path)
         )
-        |> walk_result(emitter, full_type, res, path)
+        |> walk_result_at(emitter, full_type, res, path)
         |> propagate_null_trimming
     end
   end
 
   defp maybe_fast_resolve(field, res, source, parent_type, path) do
-    resolve_field(field, res, source, parent_type, path)
+    resolve_field_at(field, res, source, parent_type, path)
   end
 
   def resolve_field(field, res, source, parent_type, path) do
+    resolve_field_at(field, res, source, parent_type, with_cache_path(path))
+  end
+
+  defp resolve_field_at(field, res, source, parent_type, {full_path, _} = path) do
     res
-    |> build_resolution_struct(field, source, parent_type, path)
+    |> build_resolution_struct(field, source, parent_type, full_path)
     |> do_resolve_field(source, path)
   end
 
@@ -402,11 +434,12 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
     fun.(res, [])
   end
 
-  defp build_result(res, source, path) do
+  defp build_result(res, source, {full_path, cache_path} = path) do
     %{
       value: value,
       extensions: extensions,
-      errors: errors
+      errors: errors,
+      parent_type: %{identifier: parent_ident}
     } = res
 
     # Every element of a list ends up with the same emitter (the field node
@@ -414,7 +447,14 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
     # instead of rebuilding it for each element. It's never written back to
     # res.definition, so middleware sees no difference; result nodes carry the
     # same emitter values as before, just shared.
-    {bp_field, res} = prepared_emitter(res, res.definition, res.parent_type, res.path)
+    # Middleware can rewrite the path used for the emitter cache.
+    key =
+      case res.path do
+        ^full_path -> [parent_ident | cache_path]
+        middleware_path -> Projector.cache_key(middleware_path, parent_ident)
+      end
+
+    {bp_field, res} = prepared_emitter(res, res.definition, key)
     full_type = bp_field.schema_node.type
 
     # if there are any errors, the value is always nil
@@ -428,13 +468,16 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
 
     value
     |> to_result(bp_field, full_type, extensions)
-    |> add_errors(Enum.reverse(errors), &put_result_error_value(&1, &2, bp_field, source, path))
-    |> walk_result(bp_field, full_type, res, path)
+    |> add_errors(
+      Enum.reverse(errors),
+      &put_result_error_value(&1, &2, bp_field, source, full_path)
+    )
+    |> walk_result_at(bp_field, full_type, res, path)
     |> propagate_null_trimming
   end
 
-  defp prepared_emitter(%{fields_cache: cache} = res, bp_field, parent_type, path) do
-    key = {:emitter, Absinthe.Resolution.Projector.cache_key(path, parent_type.identifier)}
+  defp prepared_emitter(%{fields_cache: cache} = res, bp_field, key) do
+    key = {:emitter, key}
 
     case Map.fetch(cache, key) do
       {:ok, emitter} ->
